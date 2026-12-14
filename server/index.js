@@ -173,11 +173,22 @@ function createApp() {
   app.get('/api/heatmap', async (req, res) => {
     const s = await ensurePipelineReady();
     const cells = buildHeatmapPayload(s);
+    const mwSlots = s.maintenanceWindows.map((mw) => ({
+      ticket: mw.ticket,
+      siteId: mw.site_id,
+      activity: mw.activity,
+      startIst: mw.start_ist,
+      endIst: mw.end_ist,
+      startSlot: Math.max(0, Math.floor((mw.startUtcMs - T0_MS) / SLOT_MS)),
+      endSlot: Math.min(TOTAL_SLOTS, Math.ceil((mw.endUtcMs - T0_MS) / SLOT_MS)),
+    }));
     res.json({
       t0Iso: T0_ISO,
       slotMinutes: 5,
       totalSlots: TOTAL_SLOTS,
       cellCount: cells.length,
+      maintenanceWindows: mwSlots,
+      incidents: s.incidents,
       cells,
     });
   });
