@@ -31,6 +31,8 @@ function getOrCreateCellState(cellId) {
       slotRrc: new Int32Array(totalSlots).fill(-1),
       slotAtt: new Int32Array(totalSlots).fill(-1),
       slotAvail: new Int16Array(totalSlots).fill(-1),
+      slotIngestSeq: new Int32Array(totalSlots),
+      slotDl: new Float64Array(totalSlots).fill(-1),
       // Incident tracking (R4 & R5)
       downRunStartSlot: -1,
       downRunLastSlot: -1,
@@ -92,6 +94,8 @@ function flushSlot(st, slotIdx, row) {
   st.slotRrc[slotIdx] = row.rrc;
   st.slotAtt[slotIdx] = row.att;
   st.slotAvail[slotIdx] = row.avail;
+  st.slotIngestSeq[slotIdx] = row.ingestSeq;
+  st.slotDl[slotIdx] = row.dl;
 
   // R4 & R5: Down only when avail_sec === 0; 2+ consecutive slots
   if (row.avail === 0) {
@@ -233,6 +237,8 @@ parentPort.on('message', (msg) => {
         slotRrc: Array.from(st.slotRrc),
         slotAtt: Array.from(st.slotAtt),
         slotAvail: Array.from(st.slotAvail),
+        slotIngestSeq: Array.from(st.slotIngestSeq),
+        slotDl: Array.from(st.slotDl),
       };
     }
 

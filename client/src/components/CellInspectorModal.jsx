@@ -1,20 +1,20 @@
 import React, { useEffect, useState } from 'react';
 
-export default function CellInspectorModal({ cellId, onClose }) {
+export default function CellInspectorModal({ cellId, onClose, mode = 'changed' }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     if (!cellId) return;
     setLoading(true);
-    fetch(`/api/cells/${encodeURIComponent(cellId)}`)
+    fetch(`/api/cells/${encodeURIComponent(cellId)}?mode=${mode}`)
       .then((r) => r.json())
       .then((d) => {
         setData(d);
         setLoading(false);
       })
       .catch(() => setLoading(false));
-  }, [cellId]);
+  }, [cellId, mode]);
 
   if (!cellId) return null;
 

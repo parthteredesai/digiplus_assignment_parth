@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const {
   runStreamingPipeline,
+  applyChangeRequest,
   T0_ISO,
   T0_MS,
   SLOT_MS,
@@ -12,22 +13,35 @@ const {
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(__dirname, '..', 'data');
+const LATE_CSV_PATH = path.join(DATA_DIR, 'kpi_late.csv');
 const CLIENT_DIST = path.resolve(__dirname, '..', 'client', 'dist');
 const HANDOVER_REF = 'NOC-4491';
 
-let state = null;
+let baselineState = null;
+let changedState = null;
 let benchmarkResult = null;
 let initPromise = null;
 
 async function ensurePipelineReady(numWorkers = 4) {
-  if (state) return state;
+  if (baselineState) return changedState || baselineState;
   if (!initPromise) {
-    initPromise = runStreamingPipeline({ dataDir: DATA_DIR, numWorkers }).then((res) => {
-      state = res;
-      return state;
+    initPromise = runStreamingPipeline({ dataDir: DATA_DIR, numWorkers }).then(async (res) => {
+      baselineState = res;
+      if (fs.existsSync(LATE_CSV_PATH)) {
+        changedState = await applyChangeRequest(baselineState, {
+          lateCsvPath: LATE_CSV_PATH,
+          minDownIntervals: 3,
+        });
+      }
+      return changedState || baselineState;
     });
   }
   return initPromise;
+}
+
+function selectState(mode) {
+  if (mode === 'baseline') return baselineState;
+  return changedState || baselineState;
 }
 
 function buildHeatmapPayload(pipelineState) {
@@ -45,8 +59,6 @@ function buildHeatmapPayload(pipelineState) {
       ? Math.ceil((Date.parse(meta.decommissioned_at) - T0_MS) / SLOT_MS)
       : null;
 
-    // Encode 576 intervals as a compact 576-char string:
-    // '0' = missing, '1' = healthy/ok, '2' = down (avail_sec=0), '3' = sleeping (avail>0, 0 traffic abnormal), '4' = decommissioned silence
     let timeline = '';
     if (sum) {
       const chars = new Array(TOTAL_SLOTS);
@@ -110,31 +122,43 @@ function createApp() {
     const s = await ensurePipelineReady();
     res.json({
       status: 'ok',
-      numWorkers: s.metrics.numWorkers,
-      elapsedMs: s.metrics.elapsedMs,
-      rowsPerSec: s.metrics.rowsPerSec,
+      numWorkers: baselineState.metrics.numWorkers,
+      elapsedMs: baselineState.metrics.elapsedMs,
+      rowsPerSec: baselineState.metrics.rowsPerSec,
+      changeRequestApplied: Boolean(changedState),
+      activeMode: changedState ? 'changed' : 'baseline',
+      cleanReadings: s.metrics.cleanReadings,
     });
   });
 
   app.get('/api/summary', async (req, res) => {
-    const s = await ensurePipelineReady();
+    await ensurePipelineReady();
+    const mode = req.query.mode === 'baseline' ? 'baseline' : changedState ? 'changed' : 'baseline';
+    const s = selectState(mode);
     res.json({
+      mode,
+      hasChangeRequest: Boolean(changedState),
       t0Iso: T0_ISO,
       totalSlots: TOTAL_SLOTS,
       metrics: s.metrics,
+      baselineAnswers: baselineState.answers,
       answers: s.answers,
+      changeRequestStats: changedState ? changedState.changeRequestStats : null,
       vendorBreakdown: s.vendorBreakdown,
       dataDictionaryAnomaly: {
         column: 'prb_util',
         affectedVendor: 'CHARLIE',
-        issue: 'Data dictionary states prb_util is 0-100% for all rows, but Vendor CHARLIE reports 0.0-1.0 fraction (max 0.995, mean 0.4200 vs 42.08/42.25 for ALPHA/BRAVO). Pipeline normalizes CHARLIE prb_util by * 100 before computing R7 averages.',
+        issue:
+          'Data dictionary states prb_util is 0-100% for all rows, but Vendor CHARLIE reports 0.0-1.0 fraction (max 0.995, mean 0.4200 vs 42.08/42.25 for ALPHA/BRAVO). Pipeline normalizes CHARLIE prb_util by * 100 before computing R7 averages.',
       },
       benchmark: benchmarkResult,
     });
   });
 
   app.get('/api/incidents', async (req, res) => {
-    const s = await ensurePipelineReady();
+    await ensurePipelineReady();
+    const mode = req.query.mode === 'baseline' ? 'baseline' : changedState ? 'changed' : 'baseline';
+    const s = selectState(mode);
     const { type = 'all', q = '' } = req.query;
     const query = String(q).trim().toLowerCase();
     let list = s.incidents;
@@ -150,6 +174,8 @@ function createApp() {
       );
     }
     res.json({
+      mode,
+      minDownIntervals: s.metrics.minDownIntervals,
       total: s.incidents.length,
       planned: s.metrics.plannedIncidents,
       unplanned: s.metrics.unplannedIncidents,
@@ -160,8 +186,11 @@ function createApp() {
   });
 
   app.get('/api/sleeping-cells', async (req, res) => {
-    const s = await ensurePipelineReady();
+    await ensurePipelineReady();
+    const mode = req.query.mode === 'baseline' ? 'baseline' : changedState ? 'changed' : 'baseline';
+    const s = selectState(mode);
     res.json({
+      mode,
       count: s.sleepingCells.length,
       suspects: s.sleepingCells,
       naturallyQuietBaseline: s.naturallyQuietBaseline,
@@ -171,7 +200,9 @@ function createApp() {
   });
 
   app.get('/api/heatmap', async (req, res) => {
-    const s = await ensurePipelineReady();
+    await ensurePipelineReady();
+    const mode = req.query.mode === 'baseline' ? 'baseline' : changedState ? 'changed' : 'baseline';
+    const s = selectState(mode);
     const cells = buildHeatmapPayload(s);
     const mwSlots = s.maintenanceWindows.map((mw) => ({
       ticket: mw.ticket,
@@ -183,6 +214,7 @@ function createApp() {
       endSlot: Math.min(TOTAL_SLOTS, Math.ceil((mw.endUtcMs - T0_MS) / SLOT_MS)),
     }));
     res.json({
+      mode,
       t0Iso: T0_ISO,
       slotMinutes: 5,
       totalSlots: TOTAL_SLOTS,
@@ -194,7 +226,9 @@ function createApp() {
   });
 
   app.get('/api/cells/:cellId', async (req, res) => {
-    const s = await ensurePipelineReady();
+    await ensurePipelineReady();
+    const mode = req.query.mode === 'baseline' ? 'baseline' : changedState ? 'changed' : 'baseline';
+    const s = selectState(mode);
     const cellId = req.params.cellId;
     const meta = s.cells.find((c) => c.cell_id === cellId);
     const sum = s.cellSummaries[cellId];
@@ -226,6 +260,7 @@ function createApp() {
     }
 
     res.json({
+      mode,
       meta,
       trafficGB: Number((Number(BigInt(sum.trafficBytes)) / 1e9).toFixed(2)),
       meanPrb: sum.prbMean !== null ? Number(sum.prbMean.toFixed(2)) : null,
@@ -236,9 +271,33 @@ function createApp() {
     });
   });
 
+  app.post('/api/change-request/apply', async (req, res) => {
+    await ensurePipelineReady();
+    if (!fs.existsSync(LATE_CSV_PATH)) {
+      return res.status(404).json({ error: 'data/kpi_late.csv not found' });
+    }
+    const minDown = Number(req.body?.minDownIntervals || 3);
+    changedState = await applyChangeRequest(baselineState, {
+      lateCsvPath: LATE_CSV_PATH,
+      minDownIntervals: minDown,
+    });
+    res.json({
+      applied: true,
+      changeRequestStats: changedState.changeRequestStats,
+      answers: changedState.answers,
+    });
+  });
+
   app.post('/api/pipeline/benchmark', async (req, res) => {
     const r1 = await runStreamingPipeline({ dataDir: DATA_DIR, numWorkers: 1 });
     const r4 = await runStreamingPipeline({ dataDir: DATA_DIR, numWorkers: 4 });
+    baselineState = r4;
+    if (fs.existsSync(LATE_CSV_PATH)) {
+      changedState = await applyChangeRequest(baselineState, {
+        lateCsvPath: LATE_CSV_PATH,
+        minDownIntervals: 3,
+      });
+    }
     benchmarkResult = {
       ranAt: new Date().toISOString(),
       workers1: { elapsedMs: r1.metrics.elapsedMs, rowsPerSec: r1.metrics.rowsPerSec },
@@ -246,8 +305,7 @@ function createApp() {
       speedup: Number((r1.metrics.elapsedMs / r4.metrics.elapsedMs).toFixed(2)),
       deterministicMatch: JSON.stringify(r1.answers) === JSON.stringify(r4.answers),
     };
-    state = r4;
-    res.json({ benchmark: benchmarkResult, answers: r4.answers });
+    res.json({ benchmark: benchmarkResult, answers: (changedState || baselineState).answers });
   });
 
   if (fs.existsSync(CLIENT_DIST)) {
@@ -266,8 +324,14 @@ if (require.main === module) {
   ensurePipelineReady(4)
     .then((s) => {
       console.log(
-        `[NOC-4491] Streaming pipeline ready (${s.metrics.numWorkers} workers, ${s.metrics.cleanReadings} clean rows, ${s.metrics.rowsPerSec} rows/s)`
+        `[NOC-4491] Streaming pipeline ready (4 workers, ${baselineState.metrics.cleanReadings} baseline rows, ${baselineState.metrics.rowsPerSec} rows/s)`
       );
+      if (changedState) {
+        const cr = changedState.changeRequestStats;
+        console.log(
+          `[NOC-4491] Change request applied incrementally (${cr.lateRowsStreamed} late rows, ${cr.gapFilled} gap-filled, ${cr.replaced} replaced, minDown=${cr.minDownIntervals}, ${cr.patchElapsedMs}ms, A6=${changedState.answers.A6}, A7=${changedState.answers.A7})`
+        );
+      }
       app.listen(PORT, () => {
         console.log(`[NOC-4491] Express NOC server listening on http://localhost:${PORT}`);
       });

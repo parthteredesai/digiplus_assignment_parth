@@ -25,6 +25,11 @@ Measured on `data/kpi_5min.csv` (278,076 data rows):
 - **A4 (Mean PRB, % by R7)**: `42.10`
 - **A5 (Sleeping cells)**: `MH1117-2,MH1685-1,MH2744-1,MH3582-2,MH6088-3,MH7871-2`
 
+## Change Request Handling (`kpi_late.csv` + `>= 3` Down Intervals)
+- **Incremental patch (no full feed re-read)**: `applyChangeRequest()` in `server/pipeline/streamPipeline.js` retains per-cell compact typed arrays (`slotIngestSeq`, `slotDl`, `slotStatus`, `slotPrb`, etc.), streams **only `data/kpi_late.csv`** (`98` rows: `69` gap-filled, `29` replaced via R1), recalculates R3 traffic deltas only for affected cells, and re-evaluates site incidents with `minDownIntervals = 3`.
+- **A6 (Total traffic after change, GB)**: `67282.61`
+- **A7 (Unplanned incidents after change)**: `14` (`21` total site incidents: `7` planned, `14` unplanned — `kpi_late.csv` adds 1 unplanned incident on `MH4672`, while the `>= 3` rule drops 3 two-interval unplanned incidents on `MH7386`, `MH2582`, and `MH2151`)
+
 ## How to Run
 Prerequisites: **Node.js 18+** (tested on `v22.17.0`).
 
@@ -59,6 +64,7 @@ All `/api/*` JSON responses include `"handover_ref": "NOC-4491"` at the top leve
 - `GET /api/sleeping-cells`
 - `GET /api/heatmap`
 - `GET /api/cells/:cellId`
+- `POST /api/change-request/apply`
 - `POST /api/pipeline/benchmark`
 
 ## What Was Cut / Trade-offs

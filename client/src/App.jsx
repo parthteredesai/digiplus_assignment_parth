@@ -4,6 +4,7 @@ import CellInspectorModal from './components/CellInspectorModal.jsx';
 
 export default function App() {
   const [tab, setTab] = useState('incidents');
+  const [mode, setMode] = useState('changed');
   const [summary, setSummary] = useState(null);
   const [incidentsData, setIncidentsData] = useState(null);
   const [sleepingData, setSleepingData] = useState(null);
@@ -15,11 +16,12 @@ export default function App() {
   const [error, setError] = useState(null);
 
   useEffect(() => {
+    const qs = `?mode=${mode}`;
     Promise.all([
-      fetch('/api/summary').then((r) => r.json()),
-      fetch('/api/incidents').then((r) => r.json()),
-      fetch('/api/sleeping-cells').then((r) => r.json()),
-      fetch('/api/heatmap').then((r) => r.json()),
+      fetch(`/api/summary${qs}`).then((r) => r.json()),
+      fetch(`/api/incidents${qs}`).then((r) => r.json()),
+      fetch(`/api/sleeping-cells${qs}`).then((r) => r.json()),
+      fetch(`/api/heatmap${qs}`).then((r) => r.json()),
     ])
       .then(([sum, inc, slp, hm]) => {
         setSummary(sum);
@@ -28,7 +30,7 @@ export default function App() {
         setHeatmapData(hm);
       })
       .catch((err) => setError(err.message));
-  }, []);
+  }, [mode]);
 
   async function runBenchmark() {
     setBenchmarking(true);
@@ -74,6 +76,8 @@ export default function App() {
   }
 
   const m = summary.metrics;
+  const cr = summary.changeRequestStats;
+  const isChanged = summary.mode === 'changed' && cr;
 
   return (
     <div className="app">
@@ -86,45 +90,80 @@ export default function App() {
           </div>
         </div>
         <div className="top-actions">
+          {summary.hasChangeRequest && (
+            <div className="controls">
+              <button
+                className={`btn ${mode === 'baseline' ? 'btn-primary' : ''}`}
+                onClick={() => setMode('baseline')}
+              >
+                Baseline (A1–A5)
+              </button>
+              <button
+                className={`btn ${mode === 'changed' ? 'btn-primary' : ''}`}
+                onClick={() => setMode('changed')}
+              >
+                After Change Request (A6–A7)
+              </button>
+            </div>
+          )}
           <span className="pill">
             <span className="dot-live" />
-            {m.numWorkers} Workers · {m.rowsPerSec.toLocaleString()} rows/s ({m.elapsedMs} ms)
+            {m.numWorkers} Workers · {m.rowsPerSec.toLocaleString()} rows/s
           </span>
-          <button className="btn btn-primary" onClick={runBenchmark} disabled={benchmarking}>
-            {benchmarking ? 'Benchmarking 1 vs 4 Workers...' : 'Benchmark 1 vs 4 Workers'}
+          <button className="btn" onClick={runBenchmark} disabled={benchmarking}>
+            {benchmarking ? 'Benchmarking...' : 'Benchmark 1 vs 4 Workers'}
           </button>
         </div>
       </header>
+
+      {cr && (
+        <div className="alert-banner" style={{ background: 'rgba(56, 189, 248, 0.08)', borderColor: 'rgba(56, 189, 248, 0.35)', color: '#bae6fd' }}>
+          <div>
+            <strong>Change Request Applied Incrementally ({cr.patchElapsedMs} ms, without re-reading kpi_5min.csv):</strong>{' '}
+            Streamed {cr.lateRowsStreamed} late rows from <span className="mono">kpi_late.csv</span> ({cr.gapFilled} gaps filled, {cr.replaced} replaced by R1, {cr.affectedCellCount} cells updated) + updated incident threshold to{' '}
+            <strong>≥ {cr.minDownIntervals} down intervals</strong>.
+          </div>
+          <div className="mono" style={{ fontSize: 12 }}>
+            A6: {summary.answers.A6 || m.totalTrafficGB} GB · A7: {summary.answers.A7 ?? m.unplannedIncidents} unplanned
+          </div>
+        </div>
+      )}
 
       <div className="kpi-grid">
         <div className="kpi-card">
           <div className="kpi-label">
             <span>Clean Readings</span>
-            <span className="kpi-tag">A1 · R1</span>
+            <span className="kpi-tag">{isChanged ? 'R1 + Late' : 'A1 · R1'}</span>
           </div>
           <div className="kpi-value">{m.cleanReadings.toLocaleString()}</div>
           <div className="kpi-sub">
-            {m.rawRowsStreamed.toLocaleString()} streamed · {m.duplicatesRemoved.toLocaleString()} duplicates dropped
+            {isChanged
+              ? `Baseline A1: ${summary.baselineAnswers.A1.toLocaleString()} (+${cr.gapFilled} gap-filled)`
+              : `${m.rawRowsStreamed.toLocaleString()} streamed · ${m.duplicatesRemoved.toLocaleString()} duplicates dropped`}
           </div>
         </div>
 
         <div className="kpi-card">
           <div className="kpi-label">
             <span>Total Traffic (48h)</span>
-            <span className="kpi-tag">A2 · R3</span>
+            <span className="kpi-tag">{isChanged ? 'A6 · R3' : 'A2 · R3'}</span>
           </div>
-          <div className="kpi-value">{summary.answers.A2} GB</div>
-          <div className="kpi-sub">SI 10⁹ bytes/GB · {m.counterResets} counter restarts handled</div>
+          <div className="kpi-value">{isChanged ? summary.answers.A6 : summary.answers.A2} GB</div>
+          <div className="kpi-sub">
+            {isChanged
+              ? `Baseline A2: ${summary.baselineAnswers.A2} GB · ${m.counterResets} resets`
+              : `SI 10⁹ bytes/GB · ${m.counterResets} counter restarts handled`}
+          </div>
         </div>
 
         <div className="kpi-card">
           <div className="kpi-label">
             <span>Unplanned Incidents</span>
-            <span className="kpi-tag">A3 · R4–R6</span>
+            <span className="kpi-tag">{isChanged ? 'A7 · ≥3 slots' : 'A3 · ≥2 slots'}</span>
           </div>
           <div className="kpi-value" style={{ color: '#fca5a5' }}>{m.unplannedIncidents}</div>
           <div className="kpi-sub">
-            {m.totalSiteIncidents} site incidents ({m.plannedIncidents} planned) · {m.singleDownIntervalsIgnored} single-slot ignored
+            {m.totalSiteIncidents} site incidents ({m.plannedIncidents} planned) · rule: ≥{m.minDownIntervals} down slots
           </div>
         </div>
 
@@ -133,7 +172,7 @@ export default function App() {
             <span>Mean PRB Utilisation</span>
             <span className="kpi-tag">A4 · R7</span>
           </div>
-          <div className="kpi-value">{summary.answers.A4}%</div>
+          <div className="kpi-value">{m.meanPrbPct.toFixed(2)}%</div>
           <div className="kpi-sub">
             {m.prbValidReadings.toLocaleString()} valid · {m.prbEmptyReadings.toLocaleString()} empty excluded
           </div>
@@ -177,7 +216,7 @@ export default function App() {
         <div className="section two-col">
           <div className="panel">
             <div className="panel-header">
-              <h3 className="panel-title">Site Incidents (Merged Overlapping Cells, ≥ 2 Down Intervals)</h3>
+              <h3 className="panel-title">Site Incidents (Merged Overlapping Cells, ≥ {m.minDownIntervals} Down Intervals)</h3>
               <div className="controls">
                 <select className="select" value={incidentType} onChange={(e) => setIncidentType(e.target.value)}>
                   <option value="all">All ({m.totalSiteIncidents})</option>
@@ -386,7 +425,7 @@ export default function App() {
         </div>
       )}
 
-      <CellInspectorModal cellId={selectedCell} onClose={() => setSelectedCell(null)} />
+      <CellInspectorModal cellId={selectedCell} onClose={() => setSelectedCell(null)} mode={mode} />
     </div>
   );
 }

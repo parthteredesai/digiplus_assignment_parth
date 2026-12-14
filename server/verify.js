@@ -14,11 +14,14 @@ async function main() {
   try {
     const endpoints = [
       '/api/health',
-      '/api/summary',
-      '/api/incidents',
+      '/api/summary?mode=baseline',
+      '/api/summary?mode=changed',
+      '/api/incidents?mode=baseline',
+      '/api/incidents?mode=changed',
       '/api/sleeping-cells',
       '/api/heatmap',
       '/api/cells/MH1685-1',
+      '/api/cells/MH4672-1?mode=changed',
     ];
 
     const results = {};
@@ -36,13 +39,29 @@ async function main() {
     const json404 = await res404.json();
     assert.strictEqual(json404.handover_ref, 'NOC-4491');
 
-    // Check answers
-    const sum = results['/api/summary'];
-    assert.strictEqual(sum.answers.A1, 272624);
-    assert.strictEqual(sum.answers.A2, '67279.38');
-    assert.strictEqual(sum.answers.A3, 16);
-    assert.strictEqual(sum.answers.A4, '42.10');
-    assert.strictEqual(sum.answers.A5, 'MH1117-2,MH1685-1,MH2744-1,MH3582-2,MH6088-3,MH7871-2');
+    // Check baseline answers A1-A5
+    const baseSum = results['/api/summary?mode=baseline'];
+    assert.strictEqual(baseSum.answers.A1, 272624);
+    assert.strictEqual(baseSum.answers.A2, '67279.38');
+    assert.strictEqual(baseSum.answers.A3, 16);
+    assert.strictEqual(baseSum.answers.A4, '42.10');
+    assert.strictEqual(baseSum.answers.A5, 'MH1117-2,MH1685-1,MH2744-1,MH3582-2,MH6088-3,MH7871-2');
+
+    // Check changed answers A6-A7 and incremental patch stats
+    const chgSum = results['/api/summary?mode=changed'];
+    assert.strictEqual(chgSum.answers.A6, '67282.61');
+    assert.strictEqual(chgSum.answers.A7, 14);
+    assert.strictEqual(chgSum.metrics.cleanReadings, 272693);
+    assert.strictEqual(chgSum.changeRequestStats.kpi5minReread, false);
+    assert.strictEqual(chgSum.changeRequestStats.lateRowsStreamed, 98);
+    assert.strictEqual(chgSum.changeRequestStats.gapFilled, 69);
+    assert.strictEqual(chgSum.changeRequestStats.replaced, 29);
+
+    // Verify MH4672 incident appears after kpi_late.csv
+    const chgInc = results['/api/incidents?mode=changed'];
+    assert.strictEqual(chgInc.total, 21);
+    assert.strictEqual(chgInc.unplanned, 14);
+    assert.ok(chgInc.incidents.some((i) => i.siteId === 'MH4672'), 'MH4672 incident missing after change');
 
     // Check HTML served
     const htmlRes = await fetch(base + '/');
@@ -57,12 +76,24 @@ async function main() {
     assert.strictEqual(benchJson.handover_ref, 'NOC-4491');
     assert.strictEqual(benchJson.benchmark.deterministicMatch, true);
 
-    console.log('ALL API & UI VERIFICATION CHECKS PASSED!');
+    // Check incremental change-request apply endpoint
+    const applyRes = await fetch(base + '/api/change-request/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ minDownIntervals: 3 }),
+    });
+    assert.strictEqual(applyRes.status, 200);
+    const applyJson = await applyRes.json();
+    assert.strictEqual(applyJson.handover_ref, 'NOC-4491');
+    assert.strictEqual(applyJson.changeRequestStats.kpi5minReread, false);
+    assert.strictEqual(applyJson.answers.A6, '67282.61');
+    assert.strictEqual(applyJson.answers.A7, 14);
+
+    console.log('ALL API, CHANGE-REQUEST & UI VERIFICATION CHECKS PASSED!');
     console.log({
-      answers: sum.answers,
-      heatmapCells: results['/api/heatmap'].cellCount,
-      incidentsTotal: results['/api/incidents'].total,
-      sleepingCount: results['/api/sleeping-cells'].count,
+      baselineAnswers: baseSum.answers,
+      changedAnswers: chgSum.answers,
+      changeRequestStats: applyJson.changeRequestStats,
       benchmark: benchJson.benchmark,
     });
   } finally {

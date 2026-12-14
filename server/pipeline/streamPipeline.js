@@ -418,6 +418,7 @@ async function runStreamingPipeline({ dataDir, numWorkers = 4, batchSize = 2000 
       unplannedIncidents: unplannedCount,
       counterResets,
       sleepingCellIds: sleepingCells.map((s) => s.cellId),
+      minDownIntervals: 2,
     },
     answers: {
       A1: cleanReadings,
@@ -433,11 +434,319 @@ async function runStreamingPipeline({ dataDir, numWorkers = 4, batchSize = 2000 
     maintenanceWindows,
     cells,
     cellSummaries,
+    _internal: {
+      prbSum,
+      prbCount,
+      vendorAgg: Object.fromEntries(
+        Object.entries(vendorAgg).map(([k, v]) => [k, { ...v, trafficBytes: v.trafficBytes.toString() }])
+      ),
+    },
+  };
+}
+
+function collectCellIncidentsFromSlots(cellSummaries, minDownIntervals) {
+  const cellIncidents = [];
+  let singleDowns = 0;
+  for (const sum of Object.values(cellSummaries)) {
+    let runStart = -1;
+    let runLast = -1;
+    let runLen = 0;
+    const closeRun = () => {
+      if (runLen >= minDownIntervals) {
+        cellIncidents.push({
+          cellId: sum.cellId,
+          siteId: sum.siteId,
+          startSlot: runStart,
+          lastSlot: runLast,
+          intervals: runLen,
+        });
+      } else if (runLen > 0) {
+        singleDowns++;
+      }
+      runStart = -1;
+      runLast = -1;
+      runLen = 0;
+    };
+    for (let s = 0; s < TOTAL_SLOTS; s++) {
+      if (sum.slotStatus[s] === 2) {
+        if (runLen === 0) {
+          runStart = s;
+          runLast = s;
+          runLen = 1;
+        } else if (s === runLast + 1) {
+          runLast = s;
+          runLen++;
+        } else {
+          closeRun();
+          runStart = s;
+          runLast = s;
+          runLen = 1;
+        }
+      } else {
+        closeRun();
+      }
+    }
+    closeRun();
+  }
+  return { cellIncidents, shortDownRunsIgnored: singleDowns };
+}
+
+/**
+ * Incrementally apply kpi_late.csv and the updated minDownIntervals rule
+ * without re-reading kpi_5min.csv.
+ */
+async function applyChangeRequest(baseState, { lateCsvPath, minDownIntervals = 3 }) {
+  const startNs = process.hrtime.bigint();
+  const cellsById = {};
+  for (const c of baseState.cells) cellsById[c.cell_id] = c;
+
+  // Shallow-clone cellSummaries with copied slot arrays so baseline remains intact
+  const cellSummaries = {};
+  for (const [cid, sum] of Object.entries(baseState.cellSummaries)) {
+    cellSummaries[cid] = {
+      ...sum,
+      slotStatus: sum.slotStatus.slice(),
+      slotVol: sum.slotVol.slice(),
+      slotPrb: sum.slotPrb.slice(),
+      slotRrc: sum.slotRrc.slice(),
+      slotAtt: sum.slotAtt.slice(),
+      slotAvail: sum.slotAvail.slice(),
+      slotIngestSeq: sum.slotIngestSeq.slice(),
+      slotDl: sum.slotDl.slice(),
+    };
+  }
+
+  let lateRowsStreamed = 0;
+  let gapFilled = 0;
+  let replaced = 0;
+  let ignored = 0;
+  const affectedCells = new Set();
+
+  // Stream ONLY kpi_late.csv (never re-reads kpi_5min.csv)
+  const stream = fs.createReadStream(lateCsvPath, { encoding: 'utf8', highWaterMark: 64 * 1024 });
+  let leftover = '';
+  let isHeader = true;
+
+  const processLine = (line) => {
+    if (!line) return;
+    if (isHeader) {
+      isHeader = false;
+      return;
+    }
+    lateRowsStreamed++;
+    const [seqS, tsStr, cellId, dlS, prbS, rrcS, _dropS, attS, availS] = line.split(',');
+    const ingestSeq = Number(seqS);
+    const slotIdx = Math.round((Date.parse(tsStr) - T0_MS) / SLOT_MS);
+    const sum = cellSummaries[cellId];
+    const meta = cellsById[cellId];
+    if (!sum || !meta || slotIdx < 0 || slotIdx >= TOTAL_SLOTS) return;
+
+    const wasEmpty = sum.slotStatus[slotIdx] === 0;
+    // R1: highest ingest_seq wins
+    if (wasEmpty || ingestSeq > sum.slotIngestSeq[slotIdx]) {
+      if (wasEmpty) gapFilled++;
+      else replaced++;
+
+      const dl = Number(dlS);
+      const prb = prbS === '' ? null : Number(prbS);
+      const rrc = Number(rrcS);
+      const att = Number(attS);
+      const avail = Number(availS);
+
+      sum.slotIngestSeq[slotIdx] = ingestSeq;
+      sum.slotDl[slotIdx] = dl;
+      sum.slotStatus[slotIdx] = avail === 0 ? 2 : 1;
+      sum.slotPrb[slotIdx] = prb === null ? -1 : meta.vendor === 'CHARLIE' ? prb * 100 : prb;
+      sum.slotRrc[slotIdx] = rrc;
+      sum.slotAtt[slotIdx] = att;
+      sum.slotAvail[slotIdx] = avail;
+      affectedCells.add(cellId);
+    } else {
+      ignored++;
+    }
+  };
+
+  for await (const chunk of stream) {
+    const combined = leftover + chunk;
+    let start = 0;
+    let nlIdx = combined.indexOf('\n', start);
+    while (nlIdx !== -1) {
+      let line = combined.slice(start, nlIdx);
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      processLine(line);
+      start = nlIdx + 1;
+      nlIdx = combined.indexOf('\n', start);
+    }
+    leftover = combined.slice(start);
+  }
+  if (leftover.trim().length > 0) processLine(leftover.trim());
+
+  // Recompute R3 traffic & R7 PRB only for affected cells
+  let totalTrafficBytes = BigInt(baseState.metrics.totalTrafficBytes);
+  let cleanReadings = baseState.metrics.cleanReadings;
+  let counterResets = baseState.metrics.counterResets;
+  let prbSum = baseState._internal.prbSum;
+  let prbCount = baseState._internal.prbCount;
+
+  const vendorAgg = {};
+  for (const [k, v] of Object.entries(baseState._internal.vendorAgg)) {
+    vendorAgg[k] = {
+      trafficBytes: BigInt(v.trafficBytes),
+      prbSum: v.prbSum,
+      prbCount: v.prbCount,
+      cleanCount: v.cleanCount,
+      resets: v.resets,
+    };
+  }
+
+  for (const cellId of affectedCells) {
+    const sum = cellSummaries[cellId];
+    const orig = baseState.cellSummaries[cellId];
+    const vs = vendorAgg[sum.vendor];
+
+    // Subtract previous cell contributions
+    const oldBytes = BigInt(orig.trafficBytes);
+    totalTrafficBytes -= oldBytes;
+    vs.trafficBytes -= oldBytes;
+    cleanReadings -= orig.cleanCount;
+    vs.cleanCount -= orig.cleanCount;
+    counterResets -= orig.resets;
+    vs.resets -= orig.resets;
+    for (let s = 0; s < TOTAL_SLOTS; s++) {
+      if (orig.slotPrb[s] >= 0) {
+        prbSum -= orig.slotPrb[s];
+        prbCount--;
+        vs.prbSum -= orig.slotPrb[s];
+        vs.prbCount--;
+      }
+    }
+
+    // Recompute affected cell across its 576 slots
+    let prevDl = null;
+    let cellBytes = 0n;
+    let cellClean = 0;
+    let cellResets = 0;
+    let cellPrbSum = 0;
+    let cellPrbCount = 0;
+
+    for (let s = 0; s < TOTAL_SLOTS; s++) {
+      if (sum.slotStatus[s] === 0) {
+        sum.slotVol[s] = 0;
+        continue;
+      }
+      cellClean++;
+      const dl = sum.slotDl[s];
+      let vol = 0;
+      if (prevDl === null) vol = 0;
+      else if (dl >= prevDl) vol = dl - prevDl;
+      else {
+        vol = dl;
+        cellResets++;
+      }
+      prevDl = dl;
+      sum.slotVol[s] = vol;
+      cellBytes += BigInt(vol);
+
+      if (sum.slotPrb[s] >= 0) {
+        cellPrbSum += sum.slotPrb[s];
+        cellPrbCount++;
+      }
+    }
+
+    sum.cleanCount = cellClean;
+    sum.trafficBytes = cellBytes.toString();
+    sum.resets = cellResets;
+    sum.prbMean = cellPrbCount > 0 ? cellPrbSum / cellPrbCount : null;
+
+    totalTrafficBytes += cellBytes;
+    vs.trafficBytes += cellBytes;
+    cleanReadings += cellClean;
+    vs.cleanCount += cellClean;
+    counterResets += cellResets;
+    vs.resets += cellResets;
+    prbSum += cellPrbSum;
+    prbCount += cellPrbCount;
+    vs.prbSum += cellPrbSum;
+    vs.prbCount += cellPrbCount;
+  }
+
+  // Apply updated minDownIntervals (3) across cells and re-merge site incidents
+  const { cellIncidents, shortDownRunsIgnored } = collectCellIncidentsFromSlots(cellSummaries, minDownIntervals);
+  const incidents = mergeSiteIncidents(cellIncidents, baseState.maintenanceWindows);
+  const plannedCount = incidents.filter((i) => i.planned).length;
+  const unplannedCount = incidents.filter((i) => !i.planned).length;
+  const { suspects: sleepingCells, naturallyQuietBaseline } = detectSleepingCells(cellSummaries, cellsById);
+
+  const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+  const totalTrafficGB = Number(totalTrafficBytes) / 1e9;
+  const meanPrbPct = prbCount > 0 ? prbSum / prbCount : 0;
+
+  const vendorBreakdown = Object.entries(vendorAgg)
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([vendor, vs]) => ({
+      vendor,
+      cleanReadings: vs.cleanCount,
+      trafficGB: Number((Number(vs.trafficBytes) / 1e9).toFixed(2)),
+      meanPrbPct: vs.prbCount > 0 ? Number((vs.prbSum / vs.prbCount).toFixed(2)) : null,
+      counterResets: vs.resets,
+    }));
+
+  return {
+    metrics: {
+      numWorkers: baseState.metrics.numWorkers,
+      rawRowsStreamed: baseState.metrics.rawRowsStreamed + lateRowsStreamed,
+      cleanReadings,
+      duplicatesRemoved: baseState.metrics.duplicatesRemoved + ignored + replaced,
+      lateDropped: 0,
+      elapsedMs: Number(elapsedMs.toFixed(2)),
+      rowsPerSec: baseState.metrics.rowsPerSec,
+      totalTrafficBytes: totalTrafficBytes.toString(),
+      totalTrafficGB: Number(totalTrafficGB.toFixed(2)),
+      meanPrbPct: Number(meanPrbPct.toFixed(2)),
+      prbValidReadings: prbCount,
+      prbEmptyReadings: cleanReadings - prbCount,
+      totalCellIncidents: cellIncidents.length,
+      singleDownIntervalsIgnored: shortDownRunsIgnored,
+      totalSiteIncidents: incidents.length,
+      plannedIncidents: plannedCount,
+      unplannedIncidents: unplannedCount,
+      counterResets,
+      sleepingCellIds: sleepingCells.map((s) => s.cellId),
+      minDownIntervals,
+    },
+    answers: {
+      A1: baseState.answers.A1,
+      A2: baseState.answers.A2,
+      A3: baseState.answers.A3,
+      A4: baseState.answers.A4,
+      A5: baseState.answers.A5,
+      A6: totalTrafficGB.toFixed(2),
+      A7: unplannedCount,
+    },
+    changeRequestStats: {
+      kpi5minReread: false,
+      lateRowsStreamed,
+      gapFilled,
+      replaced,
+      ignored,
+      affectedCellCount: affectedCells.size,
+      affectedCells: [...affectedCells].sort(),
+      minDownIntervals,
+      patchElapsedMs: Number(elapsedMs.toFixed(2)),
+    },
+    vendorBreakdown,
+    incidents,
+    sleepingCells,
+    naturallyQuietBaseline,
+    maintenanceWindows: baseState.maintenanceWindows,
+    cells: baseState.cells,
+    cellSummaries,
   };
 }
 
 module.exports = {
   runStreamingPipeline,
+  applyChangeRequest,
   T0_ISO,
   T0_MS,
   SLOT_MS,
