@@ -1,0 +1,18 @@
+{
+  "name": "digiplus-noc-handover",
+  "version": "1.0.0",
+  "description": "DigiPlus IT Campus Assessment - Night Shift Handover Streaming Pipeline & NOC Console",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "pipeline": "node server/runPipelineCli.js",
+    "benchmark": "node server/benchmark.js",
+    "test": "node server/verify.js",
+    "build": "npm --prefix client run build",
+    "setup": "npm install && npm --prefix client install"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2"
+  }
+}
